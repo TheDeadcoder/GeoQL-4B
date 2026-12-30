@@ -10,3 +10,5 @@ wandb/
 .env*
 .DS_Store
 checkpoints/
+work/
+out/

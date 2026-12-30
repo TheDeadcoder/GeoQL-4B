@@ -413,6 +413,27 @@ docker run -d --name overpass --platform linux/amd64 \
 # then pass --convert_url http://localhost:12346/api/convert
 ```
 
+### 4.5 Reinforcement learning with execution rewards
+
+The code in `rl/` fine-tunes three small models and trains them further with rewards from geoql-env, an
+environment that runs every answer on real map data and on edited copies of it. It is separate from the
+experiments above. `scripts/env_*` is an earlier pilot of the same idea.
+
+```bash
+# on a Mac with Docker and a geoql-env checkout next to this one: write work/bundle.tar
+bash rl/pack.sh
+
+# as root on a Linux machine with an NVIDIA GPU, in the unpacked bundle
+bash rl/setup.sh
+venv/bin/python rl/job.py check:qwen3-4b sft:qwen3-4b start:qwen3-4b
+
+# the tests need geoql-env but neither a GPU nor vLLM (HF_HUB_OFFLINE=0 lets them download the tokenizers)
+python rl/test_rl.py
+```
+
+The stages are described in `rl/job.py`. Everything to keep is written to `out/` and listed with its SHA-256 in
+`out/manifest.sha256`. The same command continues a job that stopped.
+
 ---
 
 ## 5. Repository layout
@@ -428,6 +449,16 @@ scripts/
   sft_modal.py               Modal app: SFT train, vLLM generate, merge and push to HF
   grpo_modal.py              Modal app: GRPO train with five separate reward components
   modal_hello.py             GPU and volume sanity check
+  env_*                      pilot of GRPO with rewards from geoql-env
+rl/
+  models.py                  the three base models, pinned, and the one way their prompts are written
+  sft.py, merge.py           LoRA fine-tuning with TRL, and its result as the starting model
+  grpo.py                    GRPO with one of four rewards, a log of every answer and an audit of that log
+  check_engine.py            compares vLLM with the trainer before a long run
+  answers.py, score.py       greedy and sampled answers, and their scores
+  job.py                     runs the stages of a GPU job and continues after a stop
+  pack.sh, setup.sh          the bundle for a GPU machine, and its installation
+  test_rl.py                 tests on the CPU with tiny random models
 preds/
   r64_20260614/              SFT rank 64 predictions, per-epoch scores, official results
   grpo_20260615/             GRPO predictions per checkpoint, official results
