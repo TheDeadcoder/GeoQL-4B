@@ -1,0 +1,473 @@
+"""Tests of the RL study's code on the CPU, with tiny random models of the three architectures and no vLLM.
+
+  python rl/test_rl.py                      # all; needs geoql-env, its generated tasks and data_out/sft_train.jsonl
+  python rl/test_rl.py Examples.test_lfm3   # one
+
+The tokenizers and configurations of the real models are read from checkpoints/tokenizers/<model>. With
+HF_HUB_OFFLINE=0 those that are missing are downloaded.
+"""
+
+import contextlib
+import json
+import os
+import random
+import re
+import sys
+import tempfile
+import unittest
+import unittest.mock
+import zlib
+from pathlib import Path
+from types import SimpleNamespace
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+import answers
+import check_engine
+import grpo
+import job
+import merge
+import models
+import score
+import sft
+
+ENV = Path(os.environ.get("GEOQL_ENV", models.ROOT.parent / "geoql-env"))
+TASKS = ENV / "data/train-tasks/li-liechtenstein"
+SFT_DATA = models.ROOT / "data_out/sft_train.jsonl"
+VERDICTS = [("pass", True), ("wrong_witness", True), ("wrong_real", False), ("rejected", False)]
+
+
+def rows(path):
+    with open(path) as f:
+        return [json.loads(line) for line in f]
+
+
+def tiny(name, folder):
+    """A random model with the architecture and vocabulary of a real one, saved like the published weights."""
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM
+    config = models.load(AutoConfig, name)
+    kinds = sorted(set(getattr(config, "layer_types", None) or ["full_attention"]))
+    config.layer_types = kinds if len(kinds) > 1 else kinds * 2
+    config.num_hidden_layers = len(config.layer_types)
+    config.hidden_size, config.intermediate_size, config.head_dim = 64, 128, 16
+    config.num_attention_heads, config.num_key_value_heads = 4, 2
+    torch.manual_seed(0)
+    AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16).save_pretrained(folder)
+    return str(folder)
+
+
+class Stub:
+    """Verdicts drawn from the answer's text, and a crash at one call if asked for."""
+
+    def __init__(self, crash_at=None):
+        self.calls, self.crash_at = 0, crash_at
+
+    def verdicts(self, task_ids, texts):
+        self.calls += 1
+        if self.calls == self.crash_at:
+            raise RuntimeError("machine lost")
+        drawn = (VERDICTS[zlib.crc32(text.encode()) % len(VERDICTS)] for text in texts)
+        return [{"category": category, "real": real} for category, real in drawn]
+
+
+def EndToken(trainer):
+    """A random model never ends its answer by itself."""
+    trainer.generation_config.forced_eos_token_id = trainer.processing_class.eos_token_id
+
+
+class Engine:
+    """Stands in for vLLM: random answers that end, with their log-probabilities under the weights and the adapter it
+    finds on the disk."""
+
+    def __init__(self, model, enable_lora, max_lora_rank, **kwargs):
+        from transformers import AutoModelForCausalLM
+        self.load, self.paths = lambda: AutoModelForCausalLM.from_pretrained(model, dtype="float32"), []
+
+    def adapted(self, request):
+        from peft import PeftModel
+        return PeftModel.from_pretrained(self.load(), request.path)
+
+    def generate(self, prompts, sampling_params, use_tqdm, lora_request):
+        import torch
+        model, outputs = self.adapted(lora_request).eval(), []
+        self.paths.append(lora_request.path)
+        for prompt in prompts:
+            answer = random.choices(range(1000, 5000), k=sampling_params.max_tokens - 1)
+            answer.append(sampling_params.stop_token_ids[0])
+            with torch.no_grad():
+                out = model(torch.tensor([prompt["prompt_token_ids"] + answer]), logits_to_keep=len(answer) + 1)
+            found = out.logits[0, :-1].log_softmax(-1)[range(len(answer)), answer].tolist()
+            outputs.append(SimpleNamespace(prompt_token_ids=prompt["prompt_token_ids"], outputs=[SimpleNamespace(
+                token_ids=answer, logprobs=[{i: SimpleNamespace(logprob=p, rank=1)} for i, p in zip(answer, found)])]))
+        return outputs
+
+
+def with_engine(engine):
+    """Take the path of a GPU machine, but on the CPU and with `engine` for vLLM."""
+    from trl import GRPOTrainer  # noqa: F401  before sys.modules is patched, or it would be imported twice
+    from trl.generation import vllm_generation
+    parts = {"LLM": engine, "SamplingParams": SimpleNamespace}
+    request = lambda name, number, path: SimpleNamespace(name=name, number=number, path=path)
+    stack, patch, precision = contextlib.ExitStack(), unittest.mock.patch, models.precision
+    stack.enter_context(patch.dict(os.environ))
+    stack.enter_context(patch.dict(sys.modules, {
+        "vllm": SimpleNamespace(**parts), "vllm.lora.request": SimpleNamespace(LoRARequest=request)}))
+    stack.enter_context(patch.multiple(vllm_generation, create=True, is_vllm_available=lambda **_: True, **parts))
+    stack.enter_context(patch.object(models, "precision", lambda cpu: precision(True)))
+    return stack
+
+
+class Folder(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name)
+
+
+class Examples(unittest.TestCase):
+    """A training example starts with the generation prompt's tokens and goes on as the template itself writes it."""
+
+    def check(self, name):
+        tokenizer, count = models.load_tokenizer(name), 0
+        for row in rows(SFT_DATA):
+            example, messages = models.example(tokenizer, row["messages"]), row["messages"]
+            start = example["labels"].count(-100)
+            whole = tokenizer.apply_chat_template(messages, tokenize=True, return_dict=True, **models.TEMPLATE)
+            whole = whole["input_ids"]
+            self.assertEqual(example["input_ids"][:start], models.prompt_ids(tokenizer, messages[:-1]))
+            self.assertEqual(example["input_ids"], whole[:len(example["input_ids"])])
+            self.assertEqual(tokenizer.decode(whole[len(example["input_ids"]):]).strip(), "")
+            self.assertEqual(example["labels"][start:], example["input_ids"][start:])
+            self.assertEqual(models.answer_text(tokenizer, example["labels"][start:]), messages[-1]["content"])
+            count += 1
+        self.assertEqual(count, 10_983)
+
+    def test_qwen3(self):
+        self.check("qwen3-4b")
+
+    def test_lfm3(self):
+        self.check("lfm3-1.7b")
+
+    def test_granite(self):
+        self.check("granite-4.2-3b")
+
+
+class Rewards(unittest.TestCase):
+    def test_gold_answers_fit_the_answer_cap_and_earn_every_reward(self):
+        tasks = models.load_tasks(["benchmark", ENV / "data/train-tasks"])
+        golds = [models.gold_answer(task) for task in tasks]
+        for name in models.BASES:
+            tokenizer = models.load_tokenizer(name)
+            longest = max(map(len, tokenizer(golds, add_special_tokens=False)["input_ids"]))
+            self.assertLess(longest, models.ANSWER_TOKENS)
+        for task, gold in zip(tasks, golds):
+            row = {"category": "pass", "real": True,
+                   **grpo.similarity(gold, task.interpretations[0].program)}
+            self.assertEqual([grpo.pay(arm, [row], 0, 1) for arm in "ERN"], [[1.0]] * 3)
+            self.assertAlmostEqual(grpo.pay("S", [row], 0, 1)[0], 1.0, msg=task.id)
+
+    def test_what_each_arm_pays(self):
+        step = [{"category": category, "real": real, "format": -0.25, "kvs": 1, "struct": 0, "chrf": 0.5, "em": 0}
+                for category, real in VERDICTS * 16]
+        self.assertEqual(grpo.pay("E", step, 0, 1)[:4], [1, 0, 0, 0])
+        self.assertEqual(grpo.pay("R", step, 0, 1)[:4], [1, 1, 0, 0])
+        self.assertAlmostEqual(grpo.pay("S", step, 0, 1)[0], -0.25 + 0.45 + 0.5 * 0.2)
+        shuffled = grpo.pay("N", step, 0, 1)
+        self.assertEqual(sorted(shuffled), sorted(grpo.pay("E", step, 0, 1)))
+        self.assertEqual(shuffled, grpo.pay("N", step, 0, 1))
+        self.assertEqual(len({tuple(grpo.pay("N", step, seed, n)) for seed in (0, 1) for n in (1, 2)}), 4)
+
+    def test_task_order(self):
+        ids = [f"t{i}" for i in range(20)]
+        order = grpo.task_order(ids, 1, 50)
+        self.assertEqual(order, grpo.task_order(random.Random(5).sample(ids, 20), 1, 50))
+        self.assertEqual(order[:30], grpo.task_order(ids, 1, 30))
+        self.assertNotEqual(order, grpo.task_order(ids, 2, 50))
+        self.assertEqual([sorted(order[i:i + 20]) for i in (0, 20)], [sorted(ids)] * 2)
+
+
+class Training(Folder):
+    """Fine-tuning, merging and RL of a tiny model, as in the study but for the engine and the grader."""
+
+    base = None
+
+    def setUp(self):
+        super().setUp()
+        self.weights = tiny(self.base, self.folder / "weights")
+        # as on a GPU, only the answers' tokens go through the output layer
+        patch = unittest.mock.patch("trl.trainer.utils._use_triton", lambda device: True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def sft(self, *more):
+        opts = sft.options(["--base", self.base, "--weights", self.weights, "--out", str(self.folder / "sft"), "--cpu",
+                            "--batch", "8", "--rank", "4", "--lr", "1e-2", *more])
+        return sft.build(opts), opts
+
+    def rl(self, arm, name, *more, crash_at=None, finish=True):
+        opts = grpo.options(["--arm", arm, "--base", self.base, "--weights", self.weights, "--tasks", str(TASKS),
+                             "--steps", "4", "--save", "2", "--seed", "3", "--rank", "4", "--lr", "1e-2",
+                             "--answer-tokens", "6", "--cpu", "--out", str(self.folder / name), *more])
+        trainer = grpo.build(opts, Stub(crash_at))
+        if finish:
+            EndToken(trainer)
+        trainer.train(resume_from_checkpoint=grpo.resume_point(opts.out))
+        return trainer, grpo.audit(opts.out), rows(self.folder / name / "rollouts.jsonl")
+
+
+class Shared:
+    def test_fine_tuning_and_merge(self):
+        import torch
+        from peft import PeftModel
+        from transformers import AutoModelForCausalLM
+        data = self.folder / "data.jsonl"
+        data.write_text("".join(json.dumps(row) + "\n" for row in rows(SFT_DATA)[::700]))
+        trainer, opts = self.sft("--data", str(data), "--epochs", "2")
+        batch = next(iter(trainer.get_train_dataloader()))
+        expected = {tuple(e["input_ids"]): e["labels"] for e in (
+            models.example(trainer.processing_class, row["messages"]) for row in rows(data))}
+        for ids, mask, labels in zip(batch["input_ids"], batch["attention_mask"], batch["labels"]):
+            length = int(mask.sum())
+            self.assertEqual(labels[:length].tolist(), expected[tuple(ids[:length].tolist())])
+            self.assertTrue((labels[length:] == -100).all())
+        trainer.train()
+        checkpoints = job.Job(None).checkpoints(self.folder / "sft")
+        self.assertEqual(len(checkpoints), 2)
+        losses = [row["loss"] for row in trainer.state.log_history if "loss" in row]
+        self.assertTrue(all(loss == loss for loss in losses))
+
+        hashes = merge.merge(self.weights, checkpoints[-1], self.folder / "merged")
+        self.assertEqual(hashes, merge.merge(self.weights, checkpoints[-1], self.folder / "again"))
+        load = lambda folder: AutoModelForCausalLM.from_pretrained(folder, dtype=torch.float32).eval()
+        ids = batch["input_ids"][:2]
+        with torch.no_grad():
+            merged = load(self.folder / "merged")(ids).logits
+            adapted = PeftModel.from_pretrained(load(self.weights), checkpoints[-1]).merge_and_unload()(ids).logits
+            before = load(self.weights)(ids).logits
+        self.assertLess((merged - adapted).abs().max(), 0.05 * (before - adapted).abs().max())
+
+    def test_reinforcement_learning(self):
+        trainer, report, log = self.rl("E", "E")
+        self.assertEqual((report["answers"], report["truncated"]), (4 * 64, 0))
+        self.assertGreater(report["pass"], 0)
+        self.assertTrue(all(row["paid"] == (row["category"] == "pass") for row in log))
+        changed = [w.abs().max().item() for n, w in trainer.model.named_parameters() if "lora_B" in n]
+        self.assertGreater(min(changed), 0)
+
+    def test_padding_changes_nothing(self):
+        import torch
+        trainer, _, _ = self.rl("E", "E", "--steps", "1")
+        ids = [models.prompt_ids(trainer.processing_class, row["prompt"]) + [50, 60, 70, 80]
+               for row in trainer.train_dataset]
+        longest = max(map(len, ids))
+        self.assertGreater(longest, min(map(len, ids)))
+        padded = torch.tensor([[0] * (longest - len(row)) + row for row in ids])
+        mask = torch.tensor([[0] * (longest - len(row)) + [1] * len(row) for row in ids])
+        score = lambda i, m: trainer._get_per_token_logps_and_entropies(trainer.model, i, m, 4)[0]
+        with torch.no_grad():
+            batch = score(padded, mask)
+            alone = torch.cat([score(torch.tensor([row]), torch.ones(1, len(row), dtype=int)) for row in ids])
+        self.assertLess((batch - alone).abs().max(), 1e-4)
+
+    def engine_check(self, engine, name):
+        with with_engine(engine):
+            return check_engine.main([
+                "--arm", "E", "--base", self.base, "--weights", self.weights, "--tasks", str(TASKS), "--steps", "4",
+                "--lr", "2e-2", "--rank", "4", "--answer-tokens", "6", "--out", str(self.folder / name)], Stub())
+
+    def test_engine_check(self):
+        engines = []
+
+        class Kept(Engine):
+            def __init__(this, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                engines.append(this)
+
+        class Deaf(Engine):
+            def adapted(this, request):
+                return this.load()
+
+        report = self.engine_check(Kept, "check")
+        self.assertTrue(report["ok"], report)
+        self.assertGreater(report["seconds_per_step"], 0)
+        self.assertLess(report["gap"], 1e-4)
+        self.assertEqual(len(set(engines[0].paths)), 4)
+        self.assertFalse(any(Path(path).exists() for path in engines[0].paths[:-1]))
+        self.assertFalse(self.engine_check(Deaf, "deaf")["ok"])
+
+
+class Qwen3(Shared, Training):
+    base = "qwen3-4b"
+
+
+class Granite(Shared, Training):
+    base = "granite-4.2-3b"
+
+
+class Lfm3(Shared, Training):
+    base = "lfm3-1.7b"
+
+    def test_arms_of_a_seed_get_the_same_tasks(self):
+        logs = {arm: self.rl(arm, arm)[2] for arm in "RSN"}
+        self.assertEqual(len({tuple((r["step"], r["task"], r["sample"]) for r in log) for log in logs.values()}), 1)
+        self.assertTrue(all(r["paid"] == r["real"] for r in logs["R"]))
+        self.assertEqual({r["paid"] for r in logs["S"]}, {-1.0})  # none of a random model's answers has a code block
+        self.assertNotEqual([r["paid"] for r in logs["N"]], [float(r["category"] == "pass") for r in logs["N"]])
+        log = self.folder / "R/rollouts.jsonl"
+        log.write_text(re.sub('"paid": [01].0', '"paid": 0.5', log.read_text(), count=1))
+        with self.assertRaises(SystemExit):
+            grpo.audit(self.folder / "R")
+
+    def test_a_run_that_stopped_continues(self):
+        whole = self.rl("E", "whole")[2]
+        with self.assertRaises(RuntimeError):
+            self.rl("E", "stopped", crash_at=4)
+        self.assertEqual(rows(self.folder / "stopped/rollouts.jsonl")[-1]["step"], 3)
+        with open(self.folder / "stopped/rollouts.jsonl", "a") as f:
+            f.write('{"step": 4, "ta')
+        for _ in range(2):  # the second time there is nothing left to do
+            self.assertEqual(self.rl("E", "stopped")[2], whole)
+
+    def test_answers_that_never_end_are_marked(self):
+        self.assertEqual(self.rl("E", "E", finish=False)[1]["truncated"], 1)
+
+    def test_correct_programs_as_training_data(self):
+        keep = self.folder / "keep.txt"
+        keep.write_text("gen-li-0001\ngen-li-0002\n")
+        trainer, _ = self.sft("--tasks", str(TASKS), "--keep", str(keep))
+        text = trainer.processing_class.decode(trainer.train_dataset[0]["input_ids"])
+        self.assertEqual(len(trainer.train_dataset), 2)
+        self.assertIn(models.load_tasks([TASKS], keep)[0].interpretations[0].program, text)
+        self.assertEqual(len(self.sft("--data", str(SFT_DATA), "--limit", "5")[0].train_dataset), 5)
+
+    def test_answers_and_their_scores(self):
+        from geoql_env import prompt
+        tokenizer, tasks = models.load_tokenizer(self.base), models.load_tasks([TASKS])[:3]
+        chats = [prompt.messages(task, "single_shot", 0) for task in tasks]
+        (self.folder / "prompts.jsonl").write_text("".join(
+            json.dumps({"task": task.id, "messages": chat}) + "\n" for task, chat in zip(tasks, chats)))
+        golds = {tuple(models.prompt_ids(tokenizer, chat)): models.example(
+            tokenizer, chat + [{"role": "assistant", "content": models.gold_answer(task)}])["labels"]
+            for task, chat in zip(tasks, chats)}
+        self.rl("E", "E", "--steps", "2")
+        adapter, seeds, used = str(self.folder / "E/checkpoint-2"), [], []
+        merge.merge(self.weights, adapter, self.folder / "merged")
+        weights = lambda folder: Path(folder, "model.safetensors").read_bytes()
+
+        class LLM:
+            def __init__(this, model, max_lora_rank=None, **kwargs):
+                this.model = weights(model), max_lora_rank
+
+            def generate(this, prompts, params, lora_request):
+                used.append((*this.model, lora_request and lora_request.path))
+                for prompt, wanted in zip(prompts, params, strict=True):
+                    seeds.extend((wanted.temperature, wanted.seed + k) for k in range(wanted.n))
+                    ids = [i for i in golds[tuple(prompt["prompt_token_ids"])] if i != -100]
+                    yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=ids, finish_reason="stop")] + [
+                        SimpleNamespace(token_ids=ids[4:9], finish_reason="length")] * (wanted.n - 1))
+
+        line = ["--base", self.base, "--weights", self.weights, "--adapter", adapter, "--greedy",
+                "--prompts", str(self.folder / "prompts.jsonl")]
+        with with_engine(LLM):
+            answers.main([*line, "--merge", "--out", str(self.folder / "merged-dev")])
+            answers.main([*line, "--samples", "4", "--out", str(self.folder / "dev")])
+        served = weights(self.weights), 4, adapter
+        self.assertEqual(used, [(weights(self.folder / "merged"), None, None), served, served])
+        greedy, samples = rows(self.folder / "dev-greedy.jsonl"), rows(self.folder / "dev-t1.jsonl")
+        self.assertEqual([r["response"] for r in greedy], [models.gold_answer(task) for task in tasks])
+        self.assertEqual([r["opens"] for r in samples], [True, False, False, False] * 3)
+        self.assertEqual([(r["task"], r["epoch"]) for r in samples], [(t.id, k) for t in tasks for k in (1, 2, 3, 4)])
+        self.assertEqual(len(set(seeds)), 3 + 12)
+
+        with unittest.mock.patch("env_grade.Grader", lambda tasks: SimpleNamespace(
+                tasks={task.id: task for task in tasks}, verdicts=Stub().verdicts)):
+            (self.folder / "tasks").mkdir()
+            for task in tasks:
+                (self.folder / "tasks" / f"{task.id}.yaml").write_text((TASKS / f"{task.id}.yaml").read_text())
+            line = ["--tasks", str(self.folder / "tasks"), "--keep", str(self.folder / "kept.txt")]
+            score.main([str(self.folder / "dev-t1.jsonl"), *line])
+            summary = json.loads((self.folder / "dev-t1-summary.json").read_text())
+            self.assertEqual((summary["answers"], summary["opens"], summary["cut"]), (12, 25, 75))
+            self.assertEqual(summary["tasks"]["tasks"], 3)
+            (self.folder / "short.jsonl").write_text((self.folder / "dev-t1.jsonl").read_text().partition("\n")[2])
+            with self.assertRaises(SystemExit):
+                score.main([str(self.folder / "short.jsonl"), *line])
+
+
+class Jobs(Folder):
+    """The job script with a stand-in for Python that only writes the files of each command."""
+
+    STAND_IN = """#!{python}
+import json, pathlib, sys
+args = sys.argv[1:]
+value = lambda name: args[args.index(name) + 1]
+with open("calls.txt", "a") as f:
+    f.write(" ".join(args) + "\\n")
+if pathlib.Path("broken").exists() and args[0].endswith("score.py"):
+    sys.exit("engine lost")
+if args[0].endswith(("sft.py", "grpo.py", "check_engine.py")):
+    for step in ("75", "150", "1000"):
+        folder = pathlib.Path(value("--out"), "checkpoint-" + step)
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in ("adapter_config.json", "adapter_model.safetensors", "optimizer.pt"):
+            (folder / name).write_text(step)
+elif "--best" in args:
+    pathlib.Path(value("--best")).write_text("checkpoint-150-greedy\\n")
+elif args[0].endswith("merge.py"):
+    pathlib.Path(args[3]).mkdir(parents=True)
+"""
+
+    def job(self, *line):
+        stand_in = self.folder / "python"
+        stand_in.write_text(self.STAND_IN.format(python=sys.executable))
+        stand_in.chmod(0o755)
+        calls = self.folder / "calls.txt"
+        calls.unlink(missing_ok=True)
+        with unittest.mock.patch.object(job, "Job", lambda opts: Real(opts, self.folder, str(stand_in))):
+            try:
+                job.main(list(line))
+            finally:
+                self.calls = calls.read_text().splitlines() if calls.exists() else []
+
+    def test_stages_resume_and_list_their_outputs(self):
+        line = ["check:lfm3-1.7b", "sft:lfm3-1.7b", "start:lfm3-1.7b", "keep:lfm3-1.7b", "E:lfm3-1.7b:0:5e-6:150",
+                "G:lfm3-1.7b:0:1e-4:3", "--score-at", "75", "150"]
+        (self.folder / "broken").touch()
+        with self.assertRaises(SystemExit):
+            self.job(*line)
+        self.assertIn("rl/score.py", self.calls[-1])
+        calls = self.calls
+        (self.folder / "broken").unlink()
+        self.job(*line)
+        self.assertIn("rl/score.py", self.calls[0])
+        self.assertEqual(sum("rl/grpo.py" in call for call in self.calls), 1)
+        self.assertEqual(sum("rl/merge.py" in call for call in self.calls), 1)
+        self.assertEqual(sum("rl/answers.py" in call for call in self.calls), 3 + 1 + 1 + 2 + 1)
+        scripts = {"sft": sft, "merge": merge, "answers": answers, "score": score, "grpo": grpo, "check_engine": grpo}
+        for call in calls + self.calls:
+            script, *args = call.split()
+            if script.startswith("rl/"):
+                scripts[Path(script).stem].options(args)  # exits if the script does not know an option
+        out = self.folder / "out"
+        self.assertEqual((out / "lfm3-1.7b/sft/adapter/adapter_model.safetensors").read_text(), "150")
+        self.assertEqual((out / "lfm3-1.7b/E-0-5e-6-150/adapter-75/adapter_model.safetensors").read_text(), "75")
+        self.assertEqual((out / "lfm3-1.7b/G-0-1e-4-3/adapter-3/adapter_model.safetensors").read_text(), "1000")
+        listed = {line.split("  ")[1] for line in (out / "manifest.sha256").read_text().splitlines()}
+        self.assertIn("lfm3-1.7b/E-0-5e-6-150/adapter-150/adapter_model.safetensors", listed)
+        self.assertIn("lfm3-1.7b.sft.checkpoint-75.log", {Path(name).name for name in listed})
+        self.assertFalse([name for name in listed if "checkpoint-" in str(Path(name).parent)])
+        self.assertEqual(list(out.rglob("optimizer.pt")), [])
+        self.job(*line)
+        self.assertEqual(self.calls, [])
+
+    def test_stages_that_do_not_exist(self):
+        for stage in ("sft:qwen", "E:qwen3-4b", "merge:qwen3-4b", "sft:qwen3-4b:1:2:3"):
+            with self.assertRaises(SystemExit):
+                self.job(stage)
+            self.assertEqual(self.calls, [])
+
+
+Real = job.Job
+
+if __name__ == "__main__":
+    unittest.main()
