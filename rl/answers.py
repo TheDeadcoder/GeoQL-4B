@@ -11,6 +11,8 @@ temporary copy of them first, as in a starting model. "opens" tells whether the 
 
 import argparse
 import json
+import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -67,7 +69,11 @@ def main(argv=None):
                             "mode": "single_shot", "response": text, "finish": sample.finish_reason,
                             "opens": text.startswith(models.FENCE)}, ensure_ascii=False) + "\n")
             print(f"{len(rows)} x {n} answers in {opts.out}-{mode}.jsonl")
+    return llm
 
 
 if __name__ == "__main__":
-    main()
+    # vLLM can crash while Python shuts down, which would fail a stage whose answers are all written
+    main().llm_engine.engine_core.shutdown()
+    sys.stdout.flush()
+    os._exit(0)

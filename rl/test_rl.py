@@ -23,6 +23,7 @@ from types import SimpleNamespace
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 import answers
 import check_engine
+import check_exact
 import grpo
 import job
 import merge
@@ -79,18 +80,19 @@ class Engine:
     """Stands in for vLLM: random answers that end, with their log-probabilities under the weights and the adapter it
     finds on the disk."""
 
-    def __init__(self, model, enable_lora, max_lora_rank, **kwargs):
+    def __init__(self, model, **kwargs):
         from transformers import AutoModelForCausalLM
         self.load, self.paths = lambda: AutoModelForCausalLM.from_pretrained(model, dtype="float32"), []
+        self.llm_engine = SimpleNamespace(engine_core=SimpleNamespace(shutdown=lambda: None))
 
     def adapted(self, request):
         from peft import PeftModel
         return PeftModel.from_pretrained(self.load(), request.path)
 
-    def generate(self, prompts, sampling_params, use_tqdm, lora_request):
+    def generate(self, prompts, sampling_params, use_tqdm=True, lora_request=None):
         import torch
-        model, outputs = self.adapted(lora_request).eval(), []
-        self.paths.append(lora_request.path)
+        model, outputs = (self.adapted(lora_request) if lora_request else self.load()).eval(), []
+        self.paths.append(lora_request and lora_request.path)
         for prompt in prompts:
             answer = random.choices(range(1000, 5000), k=sampling_params.max_tokens - 1)
             answer.append(sampling_params.stop_token_ids[0])
@@ -150,6 +152,32 @@ class Examples(unittest.TestCase):
 
     def test_granite(self):
         self.check("granite-4.2-3b")
+
+
+class Positions(Folder):
+    def test_only_lfm3_gets_a_clearer_configuration(self):
+        import torch
+        from transformers import AutoConfig, AutoModelForCausalLM
+        for name in models.BASES:
+            published, folder = models.TOKENIZERS / name, self.folder / name
+            settled = Path(models.settle_positions(published, folder))
+            self.assertEqual(settled, folder if name == "lfm3-1.7b" else published)
+        rope = lambda path: json.loads((path / "config.json").read_text()).pop("rope_parameters")
+        old, new = rope(published.parent / "lfm3-1.7b"), rope(self.folder / "lfm3-1.7b")
+        self.assertEqual(new.pop("full_attention"), {**old.pop("full_attention"), "rope_type": "proportional"})
+        self.assertEqual(new, old)
+        self.assertEqual({p.name for p in (self.folder / "lfm3-1.7b").iterdir()},
+                         {p.name for p in (published.parent / "lfm3-1.7b").iterdir()})
+
+        # half of each head must not move with the word position
+        weights = tiny("lfm3-1.7b", self.folder / "weights")
+        settled = models.settle_positions(weights, self.folder / "settled")
+        turned = {}
+        for path in (weights, settled):
+            model = AutoModelForCausalLM.from_pretrained(path, config=AutoConfig.from_pretrained(path))
+            _, sin = model.model.rotary_emb(torch.zeros(1), torch.arange(5)[None], "full_attention")
+            turned[str(path)] = (sin[0, 4] != 0).float().mean().item()
+        self.assertEqual(list(turned.values()), [1.0, 0.5])
 
 
 class Rewards(unittest.TestCase):
@@ -296,6 +324,19 @@ class Shared:
         self.assertFalse(self.engine_check(Deaf, "deaf")["ok"])
 
 
+    def exact_check(self, weights, engine=Engine):
+        prompts, out = self.folder / "prompts.jsonl", self.folder / "exact.json"
+        prompts.write_text("".join(json.dumps({"messages": row["messages"][:-1]}) + "\n" for row in rows(SFT_DATA)[:9]))
+        with with_engine(engine), unittest.mock.patch.object(check_exact, "ANSWERS", 4):
+            check_exact.main(["--base", self.base, "--weights", weights, "--prompts", str(prompts), "--out", str(out)])
+        return json.loads(out.read_text())
+
+    def test_exact_check(self):
+        report = self.exact_check(self.weights)
+        self.assertEqual((report["ok"], report["answers"], report["tokens"]), (True, 4, 4 * models.ANSWER_TOKENS))
+        self.assertLess(report["gap"], 1e-4)
+
+
 class Qwen3(Shared, Training):
     base = "qwen3-4b"
 
@@ -306,6 +347,16 @@ class Granite(Shared, Training):
 
 class Lfm3(Shared, Training):
     base = "lfm3-1.7b"
+
+    def test_a_model_that_vllm_reads_in_another_way_is_found(self):
+        settled = models.settle_positions(self.weights, self.folder / "settled")
+
+        class Published(Engine):
+            def __init__(this, model, **kwargs):
+                super().__init__(settled)
+
+        self.assertFalse(self.exact_check(self.weights, Published)["ok"])
+        self.assertTrue(self.exact_check(settled, Published)["ok"])
 
     def test_arms_of_a_seed_get_the_same_tasks(self):
         logs = {arm: self.rl(arm, arm)[2] for arm in "RSN"}
@@ -440,10 +491,13 @@ elif args[0].endswith("merge.py"):
         (self.folder / "broken").unlink()
         self.job(*line)
         self.assertIn("rl/score.py", self.calls[0])
+        for script in ("rl/check_exact.py", "rl/check_engine.py"):
+            self.assertEqual([sum(script in call for call in part) for part in (calls, self.calls)], [1, 1])
         self.assertEqual(sum("rl/grpo.py" in call for call in self.calls), 1)
         self.assertEqual(sum("rl/merge.py" in call for call in self.calls), 1)
         self.assertEqual(sum("rl/answers.py" in call for call in self.calls), 3 + 1 + 1 + 2 + 1)
-        scripts = {"sft": sft, "merge": merge, "answers": answers, "score": score, "grpo": grpo, "check_engine": grpo}
+        scripts = {"sft": sft, "merge": merge, "answers": answers, "score": score, "grpo": grpo, "check_engine": grpo,
+                   "check_exact": check_exact}
         for call in calls + self.calls:
             script, *args = call.split()
             if script.startswith("rl/"):

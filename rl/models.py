@@ -96,8 +96,31 @@ def load_tasks(refs, keep=None):
 def fetch(name):
     """The folder of a model's published files, downloaded once, without code files: the libraries know all three."""
     from huggingface_hub import snapshot_download
-    return snapshot_download(BASES[name].repo, revision=BASES[name].revision,
-                             allow_patterns=["*.safetensors", "*.json", "*.jinja", "merges.txt"])
+    folder = snapshot_download(BASES[name].repo, revision=BASES[name].revision,
+                               allow_patterns=["*.safetensors", "*.json", "*.jinja", "merges.txt"])
+    return settle_positions(folder, ROOT / "work" / name / "published")
+
+
+def settle_positions(published, folder):
+    """The published files, or `folder` with links to them and a clearer configuration.
+
+    LFM3's full-attention layers turn only a part of each head by the word position. Its configuration says so with a
+    `partial_rotary_factor` next to the type `default`. vLLM reads that as the type `proportional`, like the code
+    published with the model; transformers ignores the factor and would train another model than vLLM runs."""
+    config = json.loads((Path(published) / "config.json").read_text())
+    unclear = [rope for rope in (config.get("rope_parameters") or {}).values() if isinstance(rope, dict)
+               and rope.get("rope_type") == "default" and rope.get("partial_rotary_factor", 1) != 1]
+    if not unclear:
+        return str(published)
+    for rope in unclear:
+        rope["rope_type"] = "proportional"
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    for path in Path(published).iterdir():
+        if path.name != "config.json" and not (folder / path.name).exists():
+            (folder / path.name).symlink_to(path.resolve())
+    (folder / "config.json").write_text(json.dumps(config, indent=1))
+    return str(folder)
 
 
 def adapter_config(name, rank):
