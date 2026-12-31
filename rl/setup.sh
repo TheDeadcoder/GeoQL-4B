@@ -2,8 +2,9 @@
 # Prepare an Ubuntu machine with an NVIDIA GPU for rl/job.py. Run it as root in the unpacked bundle of rl/pack.sh:
 #   bash rl/setup.sh
 # It installs the packages of rl/requirements.txt into venv/ and checks the GPU, builds the pinned Overpass release in
-# /app, where geoql-env's local engine mode expects it, and builds every world and witness world. It fails unless every
-# gold answer equals its lock. Run it again after a failure; finished parts are kept.
+# /app, where geoql-env's local engine mode expects it, and builds the worlds and witness worlds of the benchmark and of
+# the RL tasks for training and dev. It fails unless every gold answer equals its lock. Run it again after a failure;
+# finished parts are kept.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OVERPASS=0.7.62.11
@@ -44,6 +45,6 @@ cd geoql-env
 "$geoql" worlds build > "$logs/worlds.log" 2>&1
 "$geoql" gold > "$logs/gold-benchmark.log" 2>&1 &
 benchmark=$!
-"$geoql" generate --check --jobs "$(nproc)" | tee "$logs/gold-generated.log"
+"$geoql" generate --check train dev --jobs "$(nproc)" | tee "$logs/gold-generated.log"
 wait "$benchmark" || { grep -E "DIFFERS|not in the lock" "$logs/gold-benchmark.log" | head; exit 1; }
 echo "SETUP DONE: every gold answer equals its lock"

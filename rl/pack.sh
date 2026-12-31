@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Write work/bundle.tar with all that a GPU machine needs besides downloads: the training code and data of this
-# repository, geoql-env's committed source with its generated tasks, and the area rules of the pinned engine image.
+# repository, geoql-env's committed source, its RL tasks for training and dev, and the area rules of the pinned engine
+# image. The test tasks are left out on purpose: no machine that trains may have them.
 #   bash rl/pack.sh [GEOQL_ENV]      # default: ../geoql-env; needs Docker
 # SOURCE in the bundle names the commits. On the machine: tar xf bundle.tar, bash rl/setup.sh, then rl/job.py.
 set -euo pipefail
@@ -21,7 +22,7 @@ changed=$(git status --porcelain -uall rl scripts | wc -l)
 } > work/SOURCE
 
 git -C "$env" archive --format=tar --prefix=geoql-env/ -o "$bundle" HEAD -- . ':(exclude)baselines'
-tar --no-xattrs --exclude .DS_Store -s '|^data|geoql-env/data|' -rf "$bundle" -C "$env" data/train-tasks
+tar --no-xattrs --exclude .DS_Store -s '|^data|geoql-env/data|' -rf "$bundle" -C "$env" data/rl-tasks/{train,dev}
 tar --no-xattrs --exclude .DS_Store --exclude __pycache__ -rf "$bundle" rl \
   scripts/{reward,env_prompts,env_grade,env_grpo,score_offline}.py \
   data_out/{sft_train,onl_dev_prompts}.jsonl OverpassNL/dataset/dataset/dataset.dev.query

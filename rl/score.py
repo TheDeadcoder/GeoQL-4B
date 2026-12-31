@@ -1,12 +1,13 @@
 """Score files of answers (answers.py) and write FILE-summary.json for each FILE.jsonl.
 
-  python rl/score.py out/lfm3-1.7b/start-t1.jsonl --tasks geoql-env/data/train-tasks/gg-guernsey-jersey benchmark:test
+  python rl/score.py out/lfm3-1.7b/start-t1.jsonl --tasks geoql-env/data/rl-tasks/dev/tl-timor-leste benchmark:test
   python rl/score.py out/qwen3-4b/sft/checkpoint-*-greedy.jsonl --overpassnl --best out/qwen3-4b/sft/best.txt
 
 With --tasks the environment grades every answer on the real world and on every witness world, and every task needs
 the same number of answers. Each entry of --tasks gets its own part of the summary, and FILE-verdicts.jsonl gets one
-line per answer. --keep writes the ids of the tasks with a training signal: some answer is right on the real world,
-and not every answer is right on every world.
+line per answer. --keep writes the ids of the tasks to train on: some answer is right on the real world, and not every
+answer is right on every world. The summary then has the shares of the tasks on which the answers to a task earn
+different rewards under E ("signal_e"), under R ("signal_r"), and on which E and R pay some answer differently.
 With --overpassnl the answers are to OverpassNL's dev questions and get the offline text score of score_offline.py;
 --best writes the name of the file that scores highest, the first of equals.
 """
@@ -52,6 +53,15 @@ def grade(rows, grader):
     return [{"task": r["task"], "epoch": r["epoch"], **v} for r, v in zip(rows, verdicts, strict=True)]
 
 
+def signals(records):
+    by = defaultdict(list)
+    for r in records:
+        by[r["task"]].append((r["category"] == "pass", r["real"]))
+    varies = lambda arm: share(by.values(), lambda pays: len({pay[arm] for pay in pays}) > 1)
+    return {"signal_e": varies(0), "signal_r": varies(1),
+            "e_and_r_differ": share(by.values(), lambda pays: any(e != r for e, r in pays))}
+
+
 def options(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("files", nargs="+")
@@ -85,7 +95,7 @@ def main(argv=None):
             if opts.keep:
                 kept = keep(records)
                 Path(opts.keep).write_text("".join(task + "\n" for task in kept))
-                summary["kept"] = len(kept)
+                summary |= {"kept": len(kept), **signals(records)}
         else:
             summary |= text_score(rows)
             best = max(best, (summary["text"], Path(stem).name), key=lambda pair: pair[0])

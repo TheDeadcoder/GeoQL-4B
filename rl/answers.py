@@ -14,7 +14,6 @@ import json
 import os
 import sys
 import tempfile
-from pathlib import Path
 
 import models
 from merge import merge
@@ -37,7 +36,6 @@ def options(argv=None):
 
 def main(argv=None):
     from vllm import LLM, SamplingParams
-    from vllm.lora.request import LoRARequest
 
     opts = options(argv)
     tokenizer = models.load_tokenizer(opts.base)
@@ -47,13 +45,11 @@ def main(argv=None):
     if opts.samples:
         modes["t1"] = (opts.samples, 1.0)
     with tempfile.TemporaryDirectory() as folder:
-        weights, adapter, serve = opts.weights or models.fetch(opts.base), None, {}
+        weights = opts.weights or models.fetch(opts.base)
         if opts.merge:
             merge(weights, opts.adapter, folder)
             weights = folder
-        elif opts.adapter:
-            rank = json.loads((Path(opts.adapter) / "adapter_config.json").read_text())["r"]
-            adapter, serve = LoRARequest("adapter", 1, opts.adapter), {"enable_lora": True, "max_lora_rank": rank}
+        adapter, serve = models.serving(None if opts.merge else opts.adapter)
         llm = LLM(model=str(weights), dtype="bfloat16", max_model_len=4096, **serve)
         for mode, (n, temperature) in modes.items():
             # vLLM gives sample k the seed `seed + k`; every prompt gets seeds of its own

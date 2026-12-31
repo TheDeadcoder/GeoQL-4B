@@ -129,8 +129,18 @@ def adapter_config(name, rank):
                       task_type="CAUSAL_LM")
 
 
-def precision(cpu):
-    return {"use_cpu": cpu, "bf16": not cpu, "model_init_kwargs": {"dtype": "float32" if cpu else "bfloat16"}}
+def serving(adapter):
+    """vLLM's request for an adapter next to the weights and the settings it needs; nothing without an adapter."""
+    if not adapter:
+        return None, {}
+    from vllm.lora.request import LoRARequest
+    rank = json.loads((Path(adapter) / "adapter_config.json").read_text())["r"]
+    return LoRARequest("adapter", 1, str(adapter)), {"enable_lora": True, "max_lora_rank": rank}
+
+
+def precision(cpu, bits=16):
+    full = cpu or bits == 32
+    return {"use_cpu": cpu, "bf16": not full, "model_init_kwargs": {"dtype": "float32" if full else "bfloat16"}}
 
 
 def record(folder, opts, **more):

@@ -4,7 +4,7 @@ Tasks are task files or folders of them, or `benchmark` (every task of the bench
 `benchmark:<split>`. It imports geoql-env, so run it with that project's environment:
 
   ../geoql-env/.venv/bin/python scripts/env_prompts.py data_out/env_prompts.jsonl
-  python scripts/env_prompts.py train-prompts.jsonl geoql-env/data/train-tasks/mt-malta
+  python scripts/env_prompts.py train-prompts.jsonl geoql-env/data/rl-tasks/train/mt-malta
 """
 
 import json

@@ -12,6 +12,7 @@ import json
 import os
 import random
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -28,11 +29,13 @@ import grpo
 import job
 import merge
 import models
+import rates
 import score
 import sft
 
 ENV = Path(os.environ.get("GEOQL_ENV", models.ROOT.parent / "geoql-env"))
-TASKS = ENV / "data/train-tasks/li-liechtenstein"
+RL_TASKS = ENV / "data/rl-tasks"
+TASKS = RL_TASKS / "train/li-liechtenstein"
 SFT_DATA = models.ROOT / "data_out/sft_train.jsonl"
 VERDICTS = [("pass", True), ("wrong_witness", True), ("wrong_real", False), ("rejected", False)]
 
@@ -83,6 +86,7 @@ class Engine:
     def __init__(self, model, **kwargs):
         from transformers import AutoModelForCausalLM
         self.load, self.paths = lambda: AutoModelForCausalLM.from_pretrained(model, dtype="float32"), []
+        self.settings, self.shift = kwargs, 0
         self.llm_engine = SimpleNamespace(engine_core=SimpleNamespace(shutdown=lambda: None))
 
     def adapted(self, request):
@@ -100,8 +104,24 @@ class Engine:
                 out = model(torch.tensor([prompt["prompt_token_ids"] + answer]), logits_to_keep=len(answer) + 1)
             found = out.logits[0, :-1].log_softmax(-1)[range(len(answer)), answer].tolist()
             outputs.append(SimpleNamespace(prompt_token_ids=prompt["prompt_token_ids"], outputs=[SimpleNamespace(
-                token_ids=answer, logprobs=[{i: SimpleNamespace(logprob=p, rank=1)} for i, p in zip(answer, found)])]))
+                token_ids=answer, logprobs=[
+                    {i: SimpleNamespace(logprob=p + self.shift, rank=1)} for i, p in zip(answer, found)])]))
         return outputs
+
+
+class Deaf(Engine):
+    """Never applies an adapter."""
+
+    def adapted(self, request):
+        return self.load()
+
+
+class Apart(Engine):
+    """Reports other log-probabilities than the trainer's."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.shift = 0.05
 
 
 def with_engine(engine):
@@ -115,7 +135,7 @@ def with_engine(engine):
     stack.enter_context(patch.dict(sys.modules, {
         "vllm": SimpleNamespace(**parts), "vllm.lora.request": SimpleNamespace(LoRARequest=request)}))
     stack.enter_context(patch.multiple(vllm_generation, create=True, is_vllm_available=lambda **_: True, **parts))
-    stack.enter_context(patch.object(models, "precision", lambda cpu: precision(True)))
+    stack.enter_context(patch.object(models, "precision", lambda cpu, bits=16: precision(True)))
     return stack
 
 
@@ -182,7 +202,7 @@ class Positions(Folder):
 
 class Rewards(unittest.TestCase):
     def test_gold_answers_fit_the_answer_cap_and_earn_every_reward(self):
-        tasks = models.load_tasks(["benchmark", ENV / "data/train-tasks"])
+        tasks = models.load_tasks(["benchmark", RL_TASKS])
         golds = [models.gold_answer(task) for task in tasks]
         for name in models.BASES:
             tokenizer = models.load_tokenizer(name)
@@ -212,6 +232,92 @@ class Rewards(unittest.TestCase):
         self.assertEqual(order[:30], grpo.task_order(ids, 1, 30))
         self.assertNotEqual(order, grpo.task_order(ids, 2, 50))
         self.assertEqual([sorted(order[i:i + 20]) for i in (0, 20)], [sorted(ids)] * 2)
+
+    def test_shares_of_tasks_with_a_signal(self):
+        right, unnoticed, wrong = VERDICTS[:3]  # right everywhere, only on the real map, and nowhere
+        answers = {"solved": [right, right], "both": [right, wrong], "only R": [unnoticed, wrong],
+                   "only R again": [wrong, unnoticed], "only E": [right, unnoticed], "fooled": [unnoticed, unnoticed],
+                   "lost": [wrong, wrong]}
+        records = [{"task": task, "category": category, "real": real}
+                   for task, verdicts in answers.items() for category, real in verdicts]
+        self.assertEqual(score.signals(records), {"signal_e": 28.57, "signal_r": 42.86, "e_and_r_differ": 57.14})
+
+
+class Limits(Folder):
+    """The rules that end a run and the one that picks the learning rates."""
+
+    def stops(self, name, values, lost=None):
+        """Whether a run stops whose steps log these values and good ones for everything else, except `lost`."""
+        good = {"loss": 0.1, grpo.GAP: 0.01, "sampling/frac_modified_importance_sampling_ratio": 0.0,
+                "sampling/importance_sampling_ratio/mean": 1.0}
+        good.pop(lost, None)
+        (self.folder / "stopped.txt").unlink(missing_ok=True)
+        steps = [{"step": i, **good, name: value} for i, value in enumerate(values, 1)]
+        (self.folder / "history.jsonl").write_text("".join(
+            json.dumps(row) + "\n" for row in [*steps, {"step": len(steps), "train_loss": 0.1}]))
+        try:
+            grpo.check_engines(self.folder)
+        except SystemExit as reason:
+            self.assertIn(name, str(reason))
+            self.assertIn(name, (self.folder / "stopped.txt").read_text())
+            return True
+        return (self.folder / "stopped.txt").exists()
+
+    def test_engines_apart_for_25_steps(self):
+        _, gap, left_out, weight = grpo.LIMITS
+        self.assertFalse(self.stops(gap, [0.02] * 60))
+        self.assertFalse(self.stops(gap, [0.09] * 24))
+        self.assertFalse(self.stops(gap, [0.01] * 30 + [0.2] + [0.01] * 30))
+        self.assertTrue(self.stops(gap, [0.01] * 300 + [0.03] * 25 + [0.01] * 300))
+        self.assertFalse(self.stops(left_out, [1 / 64, 0, 0] * 20))
+        self.assertTrue(self.stops(left_out, [1 / 64, 1 / 64, 0] * 20))
+        self.assertFalse(self.stops(weight, [0.85, 1.15] * 20))
+        self.assertTrue(self.stops(weight, [0.89] * 25))
+        self.assertTrue(self.stops(weight, [1.11] * 25))
+        self.assertTrue(self.stops("loss", [0.1] * 30 + [float("nan")]))
+        with self.assertRaises(KeyError):  # a limit must not go quiet because TRL has renamed its value
+            self.stops("loss", [0.1] * 25, lost=gap)
+
+    def test_answers_without_a_result(self):
+        self.assertEqual([grpo.no_result({"category": category, "real": real}) for category, real in (
+            ("timeout", False), ("runtime_error", False), ("timeout", True), ("wrong_real", False))],
+            [True, True, False, False])
+        grpo.check_results(self.folder, 192, 38_400)
+        with self.assertRaises(SystemExit):
+            grpo.check_results(self.folder, 193, 38_400)
+
+    def test_learning_rates(self):
+        def summary(path, first, second):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Path(f"{path}-greedy-summary.json").write_text(json.dumps({
+                "answers": 427, "dev-a": {"tasks": 180, "pass": first}, "dev-b": {"tasks": 180, "pass": second},
+                "benchmark:test": {"tasks": 67, "pass": 99}}))
+
+        def choice(slow=(50, 50), fast=(53, 53), before=(52, 52), unpaid=0.5, g=(40, 43)):
+            summary(self.folder / "start", 30, 50)
+            for rate, last in (("5e-6", slow), ("2e-5", fast)):
+                for arm, value, best in zip("ER", last, before):
+                    run = self.folder / f"{arm}-0-{rate}-600"
+                    for step in rates.SCORED:
+                        summary(run / f"dev-{step}", *[
+                            value if step == 600 else best if step == 300 else min(best, 45)] * 2)
+                    paid = [0.0] * 8000 + [float(i % 8 == 0 and i / 3200 >= unpaid) for i in range(3200)]
+                    (run / "rollouts.jsonl").write_text("".join(f'{{"paid": {p}}}\n' for p in paid))
+            for rate, value in zip(("2e-5", "1e-4"), g):
+                summary(self.folder / f"G-0-{rate}-2/dev-2", value, value)
+            report = rates.main([str(self.folder)])
+            self.assertEqual(report, json.loads((self.folder / "rates.json").read_text()))
+            broken = [rule for rule, kept in report["2e-5 for E and R is"].items() if not kept]
+            self.assertEqual(report["E and R"], "5e-6" if broken else "2e-5")
+            return broken, report["G"]
+
+        self.assertEqual(choice(), ([], "1e-4"))
+        self.assertEqual(choice(fast=(52, 52), g=(40, 42)), (["more than 2 points above 5e-6"], "2e-5"))
+        self.assertEqual(choice(slow=(30, 30), fast=(39, 60), before=(41, 52)), (["not below the start"], "1e-4"))
+        self.assertEqual(choice(before=(52, 56.1)), (["at most 3 points below its best"], "1e-4"))
+        self.assertEqual(choice(before=(52, 56)), ([], "1e-4"))
+        self.assertEqual(choice(unpaid=0.8), (["under 80% of the prompts unpaid"], "1e-4"))
+        self.assertEqual(choice(unpaid=0.79, g=(30, 39)), ([], "2e-5"))
 
 
 class Training(Folder):
@@ -297,11 +403,13 @@ class Shared:
             alone = torch.cat([score(torch.tensor([row]), torch.ones(1, len(row), dtype=int)) for row in ids])
         self.assertLess((batch - alone).abs().max(), 1e-4)
 
+    def line(self, name, *more):
+        return ["--arm", "E", "--base", self.base, "--weights", self.weights, "--tasks", str(TASKS), "--steps", "4",
+                "--lr", "2e-2", "--rank", "4", "--answer-tokens", "6", "--out", str(self.folder / name), *more]
+
     def engine_check(self, engine, name):
         with with_engine(engine):
-            return check_engine.main([
-                "--arm", "E", "--base", self.base, "--weights", self.weights, "--tasks", str(TASKS), "--steps", "4",
-                "--lr", "2e-2", "--rank", "4", "--answer-tokens", "6", "--out", str(self.folder / name)], Stub())
+            return check_engine.main(self.line(name, "--seed", "5"), Stub())
 
     def test_engine_check(self):
         engines = []
@@ -311,30 +419,34 @@ class Shared:
                 super().__init__(*args, **kwargs)
                 engines.append(this)
 
-        class Deaf(Engine):
-            def adapted(this, request):
-                return this.load()
-
+        (self.folder / "check").mkdir()
+        (self.folder / "check/rollouts.jsonl").write_text("left by a check that was cut off")
         report = self.engine_check(Kept, "check")
         self.assertTrue(report["ok"], report)
+        self.assertEqual([engines[0].settings[name] for name in ("seed", "max_lora_rank")], [5, 4])
         self.assertGreater(report["seconds_per_step"], 0)
         self.assertLess(report["gap"], 1e-4)
         self.assertEqual(len(set(engines[0].paths)), 4)
         self.assertFalse(any(Path(path).exists() for path in engines[0].paths[:-1]))
         self.assertFalse(self.engine_check(Deaf, "deaf")["ok"])
 
-
-    def exact_check(self, weights, engine=Engine):
+    def exact_check(self, weights, engine=Engine, *more):
         prompts, out = self.folder / "prompts.jsonl", self.folder / "exact.json"
         prompts.write_text("".join(json.dumps({"messages": row["messages"][:-1]}) + "\n" for row in rows(SFT_DATA)[:9]))
         with with_engine(engine), unittest.mock.patch.object(check_exact, "ANSWERS", 4):
-            check_exact.main(["--base", self.base, "--weights", weights, "--prompts", str(prompts), "--out", str(out)])
+            check_exact.main(["--base", self.base, "--weights", weights, "--prompts", str(prompts), "--out", str(out),
+                              *more])
         return json.loads(out.read_text())
 
     def test_exact_check(self):
         report = self.exact_check(self.weights)
         self.assertEqual((report["ok"], report["answers"], report["tokens"]), (True, 4, 4 * models.ANSWER_TOKENS))
         self.assertLess(report["gap"], 1e-4)
+        self.rl("E", "E", "--steps", "2")
+        adapter = "--adapter", str(self.folder / "E/checkpoint-2")
+        self.assertLess(self.exact_check(self.weights, Engine, *adapter)["gap"], 1e-4)
+        report = self.exact_check(self.weights, Deaf, *adapter)
+        self.assertEqual((report["ok"], abs(report["signed"]) <= report["gap"]), (False, True))
 
 
 class Qwen3(Shared, Training):
@@ -379,13 +491,42 @@ class Lfm3(Shared, Training):
         for _ in range(2):  # the second time there is nothing left to do
             self.assertEqual(self.rl("E", "stopped")[2], whole)
 
+    def test_a_run_with_vllm_continues_with_its_adapter(self):
+        with with_engine(Engine):
+            with self.assertRaises(RuntimeError):
+                grpo.main(self.line("run", "--save", "2"), Stub(crash_at=3))
+            grpo.main(self.line("run", "--save", "2"), Stub())
+        history = [row for row in rows(self.folder / "run/history.jsonl") if "loss" in row]
+        self.assertEqual([row["step"] for row in history], [1, 2, 3, 4])
+        self.assertLess(max(row[grpo.GAP] for row in history), 1e-4)
+
+    def test_a_run_that_broke_a_limit_stays_stopped(self):
+        class Overloaded(Stub):
+            def verdicts(self, task_ids, texts):
+                return [{"category": "timeout", "real": False}] * len(texts)
+
+        with with_engine(Apart), unittest.mock.patch.object(grpo, "WINDOW", 3):
+            for grader in (Stub(), Stub(crash_at=1)):  # the second time it does not even start
+                with self.assertRaisesRegex(SystemExit, "stopped: sampling/sampling_logp_difference/mean is 0.05"):
+                    grpo.main(self.line("apart", "--save", "1"), grader)
+        self.assertEqual(rows(self.folder / "apart/rollouts.jsonl")[-1]["step"], 3)
+        with self.assertRaisesRegex(SystemExit, "64 of 256 answers have no result on the real map"):
+            grpo.main(self.line("overloaded", "--cpu"), Overloaded())
+
+    def test_number_format_of_vllm(self):
+        for bits, wanted in (("16", None), ("32", "float32")):
+            opts = grpo.options(self.line("run", "--bits", bits, "--seed", "7"))
+            settings = grpo.start_engine(dict, opts, model="weights", seed=0)
+            self.assertEqual((settings["seed"], settings.get("dtype"), settings["model"]), (7, wanted, "weights"))
+            self.assertEqual(models.precision(False, int(bits))["bf16"], bits == "16")
+
     def test_answers_that_never_end_are_marked(self):
         self.assertEqual(self.rl("E", "E", finish=False)[1]["truncated"], 1)
 
     def test_correct_programs_as_training_data(self):
         keep = self.folder / "keep.txt"
-        keep.write_text("gen-li-0001\ngen-li-0002\n")
-        trainer, _ = self.sft("--tasks", str(TASKS), "--keep", str(keep))
+        keep.write_text("rl-li-0001\nrl-li-0002\n")
+        trainer, _ = self.sft("--tasks", str(TASKS), "--keep", str(keep), "--limit", "5")  # more than there are
         text = trainer.processing_class.decode(trainer.train_dataset[0]["input_ids"])
         self.assertEqual(len(trainer.train_dataset), 2)
         self.assertIn(models.load_tasks([TASKS], keep)[0].interpretations[0].program, text)
@@ -448,6 +589,8 @@ class Lfm3(Shared, Training):
 class Jobs(Folder):
     """The job script with a stand-in for Python that only writes the files of each command."""
 
+    LINE = ["sft:lfm3-1.7b", "start:lfm3-1.7b", "keep:lfm3-1.7b", "arms:lfm3-1.7b", "E:lfm3-1.7b:0:5e-6:600",
+            "S:lfm3-1.7b:0:5e-6:150", "G:lfm3-1.7b:0:1e-4:2"]
     STAND_IN = """#!{python}
 import json, pathlib, sys
 args = sys.argv[1:]
@@ -457,45 +600,55 @@ with open("calls.txt", "a") as f:
 if pathlib.Path("broken").exists() and args[0].endswith("score.py"):
     sys.exit("engine lost")
 if args[0].endswith(("sft.py", "grpo.py", "check_engine.py")):
-    for step in ("75", "150", "1000"):
+    for step in ("10", "75", "150", "300", "450", "600"):
         folder = pathlib.Path(value("--out"), "checkpoint-" + step)
         folder.mkdir(parents=True, exist_ok=True)
         for name in ("adapter_config.json", "adapter_model.safetensors", "optimizer.pt"):
             (folder / name).write_text(step)
+elif "--keep" in args:
+    share = 9.9 if pathlib.Path("few").exists() else 10
+    pathlib.Path(args[1].replace(".jsonl", "-summary.json")).write_text(json.dumps(
+        dict(signal_e=share, signal_r=50, e_and_r_differ=30)))
 elif "--best" in args:
     pathlib.Path(value("--best")).write_text("checkpoint-150-greedy\\n")
 elif args[0].endswith("merge.py"):
     pathlib.Path(args[3]).mkdir(parents=True)
 """
 
-    def job(self, *line):
+    def job(self, *line, root=None):
+        root = root or self.folder
         stand_in = self.folder / "python"
         stand_in.write_text(self.STAND_IN.format(python=sys.executable))
         stand_in.chmod(0o755)
-        calls = self.folder / "calls.txt"
+        calls = root / "calls.txt"
         calls.unlink(missing_ok=True)
-        with unittest.mock.patch.object(job, "Job", lambda opts: Real(opts, self.folder, str(stand_in))):
+        with unittest.mock.patch.object(job, "Job", lambda opts: Real(opts, root, str(stand_in))):
             try:
                 job.main(list(line))
             finally:
                 self.calls = calls.read_text().splitlines() if calls.exists() else []
 
     def test_stages_resume_and_list_their_outputs(self):
-        line = ["check:lfm3-1.7b", "sft:lfm3-1.7b", "start:lfm3-1.7b", "keep:lfm3-1.7b", "E:lfm3-1.7b:0:5e-6:150",
-                "G:lfm3-1.7b:0:1e-4:3", "--score-at", "75", "150"]
+        line = ["check:lfm3-1.7b", *self.LINE]
         (self.folder / "broken").touch()
         with self.assertRaises(SystemExit):
             self.job(*line)
         self.assertIn("rl/score.py", self.calls[-1])
+        self.assertIn("logs/lfm3-1.7b.check.dev.score.log", (self.folder / "out/manifest.sha256").read_text())
         calls = self.calls
         (self.folder / "broken").unlink()
         self.job(*line)
         self.assertIn("rl/score.py", self.calls[0])
-        for script in ("rl/check_exact.py", "rl/check_engine.py"):
-            self.assertEqual([sum(script in call for call in part) for part in (calls, self.calls)], [1, 1])
-        self.assertEqual(sum("rl/grpo.py" in call for call in self.calls), 1)
-        self.assertEqual(sum("rl/merge.py" in call for call in self.calls), 1)
-        self.assertEqual(sum("rl/answers.py" in call for call in self.calls), 3 + 1 + 1 + 2 + 1)
+        count = lambda part, script: sum(call.startswith(f"rl/{script}.py") for call in part)
+        self.assertEqual([count(calls, script) for script in ("check_exact", "check_engine")], [2, 1])
+        self.assertEqual([count(self.calls, script) for script in ("check_exact", "check_engine", "merge")], [2, 1, 1])
+        self.assertEqual(count(self.calls, "grpo"), 3 + 1 + 1)
+        self.assertEqual(count(self.calls, "answers"), 6 + 1 + 1 + 4 + 1 + 1)
+        self.assertFalse([call for call in self.calls if str(self.folder) in call])
+        self.assertEqual({task for call in calls + self.calls if "--tasks" in call
+                          for task in re.findall(r"geoql-env/\S+|benchmark\S+", call)}, {
+            "geoql-env/data/rl-tasks/train", "geoql-env/data/rl-tasks/dev/gg-guernsey-jersey",
+            "geoql-env/data/rl-tasks/dev/tl-timor-leste", "benchmark:test"})
         scripts = {"sft": sft, "merge": merge, "answers": answers, "score": score, "grpo": grpo, "check_engine": grpo,
                    "check_exact": check_exact}
         for call in calls + self.calls:
@@ -504,15 +657,46 @@ elif args[0].endswith("merge.py"):
                 scripts[Path(script).stem].options(args)  # exits if the script does not know an option
         out = self.folder / "out"
         self.assertEqual((out / "lfm3-1.7b/sft/adapter/adapter_model.safetensors").read_text(), "150")
-        self.assertEqual((out / "lfm3-1.7b/E-0-5e-6-150/adapter-75/adapter_model.safetensors").read_text(), "75")
-        self.assertEqual((out / "lfm3-1.7b/G-0-1e-4-3/adapter-3/adapter_model.safetensors").read_text(), "1000")
+        adapters = {str(path.parent.relative_to(out / "lfm3-1.7b")): path.read_text()
+                    for path in out.glob("lfm3-1.7b/*-*-*-*/adapter-*/adapter_model.safetensors")}
+        self.assertEqual(adapters, {
+            **{f"E-0-5e-6-600/adapter-{step}": str(step) for step in (150, 300, 450, 600)},
+            "S-0-5e-6-150/adapter-150": "150", "G-0-1e-4-2/adapter-2": "600"})
         listed = {line.split("  ")[1] for line in (out / "manifest.sha256").read_text().splitlines()}
-        self.assertIn("lfm3-1.7b/E-0-5e-6-150/adapter-150/adapter_model.safetensors", listed)
+        self.assertIn("lfm3-1.7b/E-0-5e-6-600/adapter-450/adapter_model.safetensors", listed)
         self.assertIn("lfm3-1.7b.sft.checkpoint-75.log", {Path(name).name for name in listed})
         self.assertFalse([name for name in listed if "checkpoint-" in str(Path(name).parent)])
         self.assertEqual(list(out.rglob("optimizer.pt")), [])
         self.job(*line)
         self.assertEqual(self.calls, [])
+
+    def test_another_machine_continues_with_a_copy_of_out(self):
+        self.job(*self.LINE)
+        other = self.folder / "other"
+        shutil.copytree(self.folder / "out", other / "out", ignore=shutil.ignore_patterns("checkpoint-*[0-9]"))
+        self.job(*self.LINE, root=other)
+        self.assertEqual([call.split()[0] for call in self.calls], ["rl/merge.py"])
+        self.assertEqual((other / "out/manifest.sha256").read_text(), (self.folder / "out/manifest.sha256").read_text())
+
+    def test_a_mark_is_for_one_command(self):
+        self.job("start:lfm3-1.7b")
+        with self.assertRaisesRegex(SystemExit, "prompts.dev was done with other arguments"):
+            self.job("start:lfm3-1.7b", "--dev", "dev/tl-timor-leste")
+        self.job("start:lfm3-1.7b", "E:lfm3-1.7b:0:5e-6:150", "--bits", "32")
+        self.assertEqual([call.split()[0] for call in self.calls], [
+            "rl/check_engine.py", "rl/check_exact.py", "rl/grpo.py", "rl/answers.py", "rl/score.py"])
+        self.assertEqual(["--bits 32" in call for call in self.calls], [True, False, True, False, False])
+        self.assertTrue((self.folder / "out/lfm3-1.7b/E-0-5e-6-150-32bit/adapter-150").is_dir())
+
+    def test_a_model_with_too_few_tasks_to_learn_from(self):
+        (self.folder / "few").touch()
+        (self.folder / "out/lfm3-1.7b").mkdir(parents=True)
+        for _ in range(2):
+            with self.assertRaisesRegex(SystemExit, "STOPPED lfm3-1.7b: E's reward varies on 9.9%"):
+                self.job("keep:lfm3-1.7b", "E:lfm3-1.7b:0:5e-6:150")
+        self.assertEqual(self.calls, [])
+        self.job("E:lfm3-1.7b:0:5e-6:150")
+        self.assertEqual(self.calls[0].split()[0], "rl/grpo.py")
 
     def test_stages_that_do_not_exist(self):
         for stage in ("sft:qwen", "E:qwen3-4b", "merge:qwen3-4b", "sft:qwen3-4b:1:2:3"):
