@@ -434,6 +434,10 @@ python rl/test_rl.py
 The stages are described in `rl/job.py`. Everything to keep is written to `out/` and listed with its SHA-256 in
 `out/manifest.sha256`. The same command continues a job that stopped.
 
+transformers 5.24.1 reads the published configuration of LFM3-1.7B in another way than vLLM and the model's own code,
+and so runs a slightly different model. `settle_positions` in `rl/models.py` corrects this. `check_exact.py` finds such
+differences.
+
 ---
 
 ## 5. Repository layout
@@ -454,7 +458,8 @@ rl/
   models.py                  the three base models, pinned, and the one way their prompts are written
   sft.py, merge.py           LoRA fine-tuning with TRL, and its result as the starting model
   grpo.py                    GRPO with one of four rewards, a log of every answer and an audit of that log
-  check_engine.py            compares vLLM with the trainer before a long run
+  check_exact.py             compares vLLM with the trainer in 32-bit numbers: is it the same model?
+  check_engine.py            compares them in ten RL steps, as in a long run
   answers.py, score.py       greedy and sampled answers, and their scores
   job.py                     runs the stages of a GPU job and continues after a stop
   pack.sh, setup.sh          the bundle for a GPU machine, and its installation

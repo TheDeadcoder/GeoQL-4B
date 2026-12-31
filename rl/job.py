@@ -3,10 +3,10 @@
   python rl/job.py check:qwen3-4b sft:qwen3-4b start:qwen3-4b
   python rl/job.py keep:lfm3-1.7b E:lfm3-1.7b:0:5e-6:150 G:lfm3-1.7b:0:1e-4:3 --score-at 75 150
 
-  check:MODEL              the whole chain in small: a short fine-tuning, ten RL steps that compare the trainer with
-                           vLLM, and the result's answers to the dev tasks
+  check:MODEL              the whole chain in small: a short fine-tuning, the trainer against vLLM in 32 bits and in
+                           ten RL steps, and the result's answers to the dev tasks
   sft:MODEL                fine-tuning; every epoch is scored on OverpassNL dev and the best is the starting model
-  start:MODEL              the starting model's answers to the dev tasks
+  start:MODEL              the starting model's answers to the dev tasks, then the trainer against vLLM as in `check`
   keep:MODEL               its 8 samples for each training task, which give the tasks with a training signal
   ARM:MODEL:SEED:LR:STEPS  an RL run on those tasks with reward E, R, S or N, and its answers to the dev tasks
   G:MODEL:SEED:LR:EPOCHS   the same with supervised training on the tasks' correct programs
@@ -103,13 +103,18 @@ class Job:
                  "--greedy", "--samples", SAMPLES, "--out", out)
         self.run(f"{name}.score", "rl/score.py", f"{out}-greedy.jsonl", f"{out}-t1.jsonl", "--tasks", *dev)
 
+    def engines(self, name, model, weights, out):
+        self.run(f"{name}.exact", "rl/check_exact.py", "--base", model, "--weights", weights,
+                 "--prompts", self.prompts("dev", self.opts.dev), "--out", f"{out}-exact.json")
+        self.training(f"{name}.rl", "rl/check_engine.py", "--arm", "S", "--base", model, "--weights", weights,
+                      "--tasks", *self.tasks(self.opts.train), "--steps", 10, "--save", 10, "--lr", "2e-4", out=out)
+
     def check(self, model):
-        out, weights, train = self.out / model / "check", self.work / model / "check", self.tasks(self.opts.train)
+        out, weights = self.out / model / "check", self.work / model / "check"
         self.training(f"{model}.check.sft", "rl/sft.py", "--base", model, "--data", "data_out/sft_train.jsonl",
                       "--limit", 1920, "--epochs", 1, out=out / "sft")
         self.run(f"{model}.check.merge", "rl/merge.py", model, *self.checkpoints(out / "sft")[-1:], weights, local=True)
-        self.training(f"{model}.check.rl", "rl/check_engine.py", "--arm", "S", "--base", model, "--weights", weights,
-                      "--tasks", *train, "--steps", 10, "--save", 10, "--lr", "2e-4", out=out / "rl")
+        self.engines(f"{model}.check", model, weights, out / "rl")
         self.evaluate(f"{model}.check.dev", model, out / "dev", weights, *self.checkpoints(out / "rl")[-1:])
 
     def sft(self, model):
@@ -128,7 +133,9 @@ class Job:
         self.start_weights(model)
 
     def start(self, model):
-        self.evaluate(f"{model}.start", model, self.out / model / "start", self.start_weights(model))
+        weights = self.start_weights(model)
+        self.evaluate(f"{model}.start", model, self.out / model / "start", weights)
+        self.engines(f"{model}.start", model, weights, self.out / model / "start-rl")
 
     def keep(self, model):
         out = self.out / model / "train"
