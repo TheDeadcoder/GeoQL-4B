@@ -425,14 +425,19 @@ bash rl/pack.sh
 
 # as root on a Linux machine with an NVIDIA GPU, in the unpacked bundle
 bash rl/setup.sh
-venv/bin/python rl/job.py check:qwen3-4b sft:qwen3-4b start:qwen3-4b
+venv/bin/python rl/job.py check:qwen3-4b sft:qwen3-4b                         # fine-tuning
+venv/bin/python rl/job.py start:qwen3-4b keep:qwen3-4b arms:qwen3-4b          # checks before the long runs
+venv/bin/python rl/job.py E:qwen3-4b:0:5e-6:600 R:qwen3-4b:0:5e-6:600         # ARM:MODEL:SEED:RATE:STEPS
 
 # the tests need geoql-env but neither a GPU nor vLLM (HF_HUB_OFFLINE=0 lets them download the tokenizers)
 python rl/test_rl.py
 ```
 
 The stages are described in `rl/job.py`. Everything to keep is written to `out/` and listed with its SHA-256 in
-`out/manifest.sha256`. The same command continues a job that stopped.
+`out/manifest.sha256`. The same command continues a job that was interrupted.
+
+A run compares vLLM, which writes the answers, with the trainer at every step. It ends for good if the two are too far
+apart over 25 steps (`LIMITS` in `rl/grpo.py`). The runs of that model are then repeated with `--bits 32`.
 
 transformers 5.24.1 reads the published configuration of LFM3-1.7B in another way than vLLM and the model's own code,
 and so runs a slightly different model. `settle_positions` in `rl/models.py` corrects this. `check_exact.py` finds such
@@ -459,8 +464,9 @@ rl/
   sft.py, merge.py           LoRA fine-tuning with TRL, and its result as the starting model
   grpo.py                    GRPO with one of four rewards, a log of every answer and an audit of that log
   check_exact.py             compares vLLM with the trainer in 32-bit numbers: is it the same model?
-  check_engine.py            compares them in ten RL steps, as in a long run
+  check_engine.py            checks in ten RL steps that the updates reach vLLM
   answers.py, score.py       greedy and sampled answers, and their scores
+  rates.py                   picks the learning rates from the short runs by a rule set before them
   job.py                     runs the stages of a GPU job and continues after a stop
   pack.sh, setup.sh          the bundle for a GPU machine, and its installation
   test_rl.py                 tests on the CPU with tiny random models
